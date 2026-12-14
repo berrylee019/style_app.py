@@ -42,11 +42,16 @@ def _safe_count(value, upper=None, default=0):
 
 
 def notify_parent(message_type, **payload):
-    """껍데기(앱인토스 미니앱)에 메시지를 보내요. 일반 브라우저에서는 아무 일도 일어나지 않아요."""
+    """껍데기(앱인토스 미니앱)에 메시지를 보내요. 일반 브라우저에서는 아무 일도 일어나지 않아요.
+
+    components.html은 Streamlit 페이지 안에 sandbox iframe을 하나 더 만들기 때문에,
+    `window.parent`는 Streamlit 페이지 자신이에요. 껍데기까지 닿으려면 `window.top`을 써요.
+    (sandbox라 origin이 'null'로 오니까 껍데기는 origin 'null'도 받아 줍니다)
+    """
     try:
         body = json.dumps({"type": message_type, **payload})
         components.html(
-            f"<script>window.parent.postMessage({body}, '*');</script>",
+            f"<script>window.top.postMessage({body}, '*');</script>",
             height=0,
         )
     except Exception:
