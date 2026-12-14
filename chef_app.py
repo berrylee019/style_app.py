@@ -9,7 +9,48 @@ import streamlit.components.v1 as components
 import markdown # 상단에 추가
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+import json
+
+# --- [사용 횟수 정책: 무료 3회/일 + 광고 보상 티켓, 프리미엄은 무제한] ---
+# 껍데기(앱인토스 미니앱 `bw-chef`)가 아래 쿼리를 붙여 이 화면을 띄웁니다.
+#   ?premium=1            프리미엄: 무제한 분석(횟수 차감 없음)
+#   ?free_ticket=N        리워드 광고로 받은 "무료 분석권" N장 (하루 최대 3장)
+#   ?used=N&used_date=... 이 기기에서 오늘 이미 쓴 분석 횟수 (껍데기 localStorage 장부)
+#   ?embed=true           상단 툴바 숨해 앱처럼 보이게(참고용, 동작에는 영향 없음)
+DAILY_FREE_LIMIT = 3   # 무료 사용자 하루 기본 횟수
+MAX_FREE_TICKETS = 3   # 광고 보상으로 받을 수 있는 하루 최대 티켓 수 (껍데기 장부와 같은 상한)
+KST = timezone(timedelta(hours=9))
+
+
+def today_key():
+    """사용 횟수를 세는 날짜 키 (한국 시간 기준 YYYY-MM-DD). 껍데기의 todayKey()와 같은 날짜를 써요."""
+    return datetime.now(KST).strftime("%Y-%m-%d")
+
+
+def _safe_count(value, upper=None, default=0):
+    """쿼리 문자열을 0 이상의 정수로 바꿔요. (망가진 값은 기본값)"""
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    if number < 0:
+        return 0
+    if upper is not None:
+        return min(number, upper)
+    return number
+
+
+def notify_parent(message_type, **payload):
+    """껍데기(앱인토스 미니앱)에 메시지를 보내요. 일반 브라우저에서는 아무 일도 일어나지 않아요."""
+    try:
+        body = json.dumps({"type": message_type, **payload})
+        components.html(
+            f"<script>window.parent.postMessage({body}, '*');</script>",
+            height=0,
+        )
+    except Exception:
+        pass
 
 # --- [구글 시트에서 미포스팅 목록 가져오기] ---
 def get_pending_recipes():
@@ -265,6 +306,35 @@ st.markdown("""
 query_params = st.query_params
 is_admin = query_params.get("mode") == "admin"
 
+# --- [사용 가능 횟수 계산] ---
+# 프리미엄이면 무제한, 무료 사용자는 "하루 기본 3회 + 광고 보상 티켓"만큼 분석할 수 있어요.
+is_premium = str(query_params.get("premium", "0")) == "1"
+bonus_tickets = _safe_count(query_params.get("free_ticket", "0"), upper=MAX_FREE_TICKETS)
+usage_limit = DAILY_FREE_LIMIT + bonus_tickets
+
+# 사용 횟수는 session_state(Streamlit 세션)와 URL(?used=&used_date=) 중 큰 값을 써요.
+# iframe이 다시 뜨거나 새로 고쳐도 남은 횟수가 되살아나지 않게 하려는 장치예요.
+#   - 세션 안에서의 연속 분석: session_state로 유지
+#   - 화면 리로드: 껍데기가 붙여 주는 ?used= 값을 session_state와 합쳐 복원
+today = today_key()
+url_used = (
+    _safe_count(query_params.get("used", "0"))
+    if str(query_params.get("used_date", "")) == today
+    else 0
+)
+if st.session_state.get("usage_date") != today:
+    st.session_state.usage_date = today
+    st.session_state.used_count = 0
+st.session_state.used_count = max(int(st.session_state.get("used_count", 0)), url_used)
+used_today = int(st.session_state.used_count)
+
+if is_premium:
+    remaining_uses = None  # 무제한
+    is_locked = False
+else:
+    remaining_uses = max(0, usage_limit - used_today)
+    is_locked = remaining_uses <= 0
+
 # --- [메인 헤더 및 상단 이미지 정렬 섹션] ---
 img_bot_col1, img_bot_col2, img_bot_col3 = st.columns([1, 8, 1])
 with img_bot_col2:
@@ -274,11 +344,39 @@ st.markdown('<div style="text-align: center; padding: 1rem 0;">', unsafe_allow_h
 st.markdown('<h1 style="font-size: 2.5rem; font-weight: 800; color: #475569;">👨‍🍳 AI 흑백요리사(영양사)</h1>', unsafe_allow_html=True)
 st.markdown('<p style="color: #94a3b8; font-size: 1.1rem;">당신의 냉장고 사진 한 장으로 시작되는 미식 대결</p>', unsafe_allow_html=True)
 st.markdown('</div>', unsafe_allow_html=True)
-    
+
+# --- [사용 현황 배지] 프리미엄은 무제한, 무료는 오늘 남은 횟수를 보여 줘요. ---
+if is_premium:
+    st.markdown(
+        '<div style="text-align:center; margin: 4px 0 14px;">'
+        '<span style="background:#facc15; color:#111827; padding:6px 14px; border-radius:999px;'
+        ' font-weight:700; font-size:14px;">프리미엄 · 무제한 분석</span></div>',
+        unsafe_allow_html=True,
+    )
+else:
+    ticket_note = f" + 광고 보상 {bonus_tickets}회" if bonus_tickets else ""
+    st.markdown(
+        '<div style="text-align:center; margin: 4px 0 14px;">'
+        '<span style="background:#1e293b; color:#e2e8f0; padding:6px 14px; border-radius:999px;'
+        ' font-weight:600; font-size:14px; border:1px solid #334155;">'
+        f"오늘 남은 무료 분석 {remaining_uses}회 (하루 {DAILY_FREE_LIMIT}회{ticket_note})"
+        '</span></div>',
+        unsafe_allow_html=True,
+    )
+
 uploaded_img = st.file_uploader("📸 냉장고 사진 업로드", type=["jpg", "jpeg", "png"])
 
 if uploaded_img:
     st.image(uploaded_img, use_container_width=True)
+
+if is_locked:
+    # 남은 횟수가 0이면 분석을 막고, 리워드 광고나 프리미엄으로 안내해요.
+    st.warning("오늘 무료 분석을 모두 사용했어요. 하단의 리워드 광고를 보거나 프리미엄으로 업그레이드해 주세요")
+    if st.button("🎁 무료 분석권 더 받기 / 프리미엄 업그레이드"):
+        # 껍데기의 페이월(리워드 광고 + 프리미엄 결제)을 열어 달라고 알려 줘요.
+        notify_parent("SHOW_PAYWALL")
+    st.session_state.chef_result = None
+elif uploaded_img:
     if st.button("🔥 레시피 대결 시작!"):
         with st.status("👨‍🍳 셰프들이 재료를 분석하고 있습니다...", expanded=True) as status:
             try:
@@ -296,6 +394,24 @@ if uploaded_img:
                 st.session_state.chef_result = response.text
                 status.update(label="✅ 레시피 완성!", state="complete", expanded=False)
                 play_celebration()
+
+                # 분석 1회를 사용으로 기록해요. (프리미엄은 차감하지 않아요)
+                if not is_premium:
+                    st.session_state.used_count = used_today + 1
+                    st.session_state.usage_date = today
+                    # 화면을 새로 고쳐도 남은 횟수가 남도록 URL에도 함께 남겨요.
+                    try:
+                        st.query_params["used"] = str(st.session_state.used_count)
+                        st.query_params["used_date"] = today
+                    except Exception:
+                        pass
+                    # 껍데기(앱인토스 미니앱) localStorage 장부에도 알려 줘요.
+                    notify_parent(
+                        "BW_CHEF_USAGE",
+                        used=st.session_state.used_count,
+                        date=today,
+                        limit=usage_limit,
+                    )
             except Exception as e:
                 st.error(f"🚨 오류 발생: {e}")
 
